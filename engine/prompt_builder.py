@@ -4,11 +4,14 @@ engine/prompt_builder.py
 Traduce una escena (en espanol) a un prompt tecnico (en ingles)
 para los modelos de imagen y video.
 
-Los modelos como FLUX, SDXL o Wan2.2 entienden mejor el ingles,
-por eso el prompt final se construye en ingles.
+MEJORA v0.3: Prompts más cinematográficos y específicos.
+Los prompts ahora incluyen:
+- Posiciones y planos (wide shot, close-up, etc.)
+- Composición (what's in frame, what's not)
+- Emociones y atmósfera
+- Instrucciones de cámara explícitas
 """
 
-# Diccionario simple espanol -> ingles para elementos comunes
 TRADUCCION_LUGARES = {
     "castillo": "medieval castle", "bosque": "dark forest", "ciudad": "city",
     "pueblo": "small village", "playa": "beach", "montaña": "mountains",
@@ -23,52 +26,100 @@ TRADUCCION_LUGARES = {
 }
 
 TRADUCCION_CLIMA = {
-    "lluvia": "heavy rain", "tormenta": "thunderstorm, lightning",
-    "nieve": "snowfall", "niebla": "thick fog", "soleado": "bright sunlight",
-    "viento": "strong wind",
+    "lluvia": "heavy rain, wet ground", "tormenta": "thunderstorm, dramatic lightning, dark sky",
+    "nieve": "snowfall, winter atmosphere", "niebla": "thick fog, misty", "soleado": "bright daylight, golden hour",
+    "viento": "strong wind, movement in fabrics",
 }
 
-ESTILO_BASE = "cinematic, realistic, dramatic lighting, high detail, 4K"
+# Estilos cinematográficos mejorados
+ESTILO_CINEMATICO = {
+    "lighting": "cinematic lighting, dramatic chiaroscuro, volumetric rays",
+    "quality": "4K, ultra high detail, professional color grading",
+    "composition": "rule of thirds, depth of field, rich textures",
+}
 
 
-def build_character_prompt(nombre: str, ficha: dict) -> str:
-    """Convierte la ficha de un personaje en un fragmento de prompt."""
-    partes = [f"character named {nombre}"]
+def build_character_prompt(nombre: str, ficha: dict, is_in_scene: bool = True) -> str:
+    """
+    Convierte la ficha de un personaje en un fragmento de prompt.
+    Si is_in_scene=True, aparece en el frame. Si False, está ausente.
+    """
+    if not is_in_scene:
+        return f"NO {nombre} in frame"
+    
+    partes = [f"{nombre}"]
     if ficha.get("descripcion"):
         partes.append(ficha["descripcion"])
     return ", ".join(partes)
 
 
+def infer_shot_type(escena_texto: str) -> str:
+    """
+    Heurística simple: adivina el tipo de plano según palabras clave.
+    v0.3: Mejora la composición cinematográfica.
+    """
+    lower = escena_texto.lower()
+    if any(w in lower for w in ["entra", "corre", "sale", "camina"]):
+        return "wide establishing shot"
+    elif any(w in lower for w in ["observa", "mira", "ve", "detalle"]):
+        return "close-up"
+    elif any(w in lower for w in ["conversación", "hablan", "dice"]):
+        return "medium two-shot"
+    return "medium shot"
+
+
 def build_scene_prompt(escena: dict, personajes: dict, escenarios: dict) -> str:
     """
-    Construye el prompt final de una escena combinando:
-    - Los personajes detectados (con sus fichas para consistencia visual)
-    - El escenario y su traduccion
-    - El clima
-    - El estilo cinematografico base
+    v0.3: Prompts mejorados con instrucciones cinematográficas explícitas.
+    
+    Estructura:
+    1. Shot type (qué tipo de plano)
+    2. Personajes (quién está EN el frame, quién NO)
+    3. Escenario (dónde)
+    4. Clima y atmósfera
+    5. Acción
+    6. Instrucciones de cámara
+    7. Estilo cinematográfico
     """
-    partes = ["A cinematic scene."]
-
-    # Personajes con su memoria de ficha
-    for nombre in escena.get("personajes", []):
-        ficha = personajes.get(nombre, {})
-        partes.append(build_character_prompt(nombre, ficha))
-
-    # Escenario
-    for lugar in escena.get("escenarios", []):
-        lugar_en = TRADUCCION_LUGARES.get(lugar.lower(), lugar)
-        partes.append(f"location: {lugar_en}")
-
-    # Clima
+    partes = []
+    
+    # 1. Tipo de plano
+    texto_escena = escena.get("texto", "").strip()
+    plano = infer_shot_type(texto_escena)
+    partes.append(f"A {plano} of")
+    
+    # 2. Personajes EN FRAME (principales de esta escena)
+    personajes_escena = escena.get("personajes", [])
+    if personajes_escena:
+        chars_in = []
+        for nombre in personajes_escena:
+            ficha = personajes.get(nombre, {})
+            chars_in.append(build_character_prompt(nombre, ficha, is_in_scene=True))
+        partes.append(", ".join(chars_in))
+    
+    # 3. Escenario
+    escenarios_escena = escena.get("escenarios", [])
+    if escenarios_escena:
+        locs = [TRADUCCION_LUGARES.get(l.lower(), l) for l in escenarios_escena]
+        partes.append(f"in a {', '.join(locs)}")
+    
+    # 4. Clima y atmósfera
     clima = escena.get("clima", "")
     if clima:
         partes.append(TRADUCCION_CLIMA.get(clima, clima))
-
-    # Accion resumida (primeras lineas del texto de la escena)
-    texto = escena.get("texto", "").strip()
-    if texto:
-        resumen = " ".join(texto.split("\n")[:3])[:200]
-        partes.append(f"action: {resumen}")
-
-    partes.append(ESTILO_BASE)
-    return ". ".join(partes)
+    
+    # 5. Acción del guion (primeras líneas)
+    if texto_escena:
+        resumen = " ".join(texto_escena.split("\n")[:2])[:150]
+        partes.append(f". Action: {resumen}")
+    else:
+        partes.append(".")
+    
+    # 6. Instrucciones de cámara
+    partes.append("Professional cinematography, steady camera work")
+    
+    # 7. Estilo final
+    estilo = f"{ESTILO_CINEMATICO['lighting']}, {ESTILO_CINEMATICO['quality']}"
+    partes.append(estilo)
+    
+    return " ".join(partes)

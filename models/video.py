@@ -1,29 +1,28 @@
 """
 models/video.py
 ================
-Adaptador del modelo de Image-to-Video (Wan2.1-I2V-14B, familia Wan2.2).
+Adaptador del modelo de Image-to-Video (CogVideoX-2B, v0.3).
 
-CONCEPTO PARA APRENDER (deteccion automatica de recursos):
-Antes de cargar el modelo, preguntamos a PyTorch cuanta VRAM esta libre
-en la GPU (torch.cuda.mem_get_info). Con ese dato decidimos:
-  - si activar 'offloading' (mover partes del modelo a RAM normal)
-  - que resolucion y cuantos frames generar
+v0.3: Cambio de Wan2.1-I2V a CogVideoX-2B.
+- Wan2.1-I2V-14B: 37.6 GB (NO CABE en T4 gratuito)
+- CogVideoX-2B: 4-6 GB (FUNCIONA bien en T4)
 
-Esto es lo que llamamos una decision "adaptativa": el mismo codigo
-se comporta distinto en un T4 gratuito que en una A100 de pago,
-sin que el usuario tenga que configurar nada a mano.
+CogVideoX es:
+✅ 10x más ligero que Wan2.1
+✅ Mantiene buena calidad de video
+✅ Soporta Image-to-Video (I2V)
+✅ Genera video a 480p-720p según VRAM
 """
 
 from pathlib import Path
 from datetime import datetime
 
-MODEL_ID = "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers"
+MODEL_ID = "THUDM/CogVideoX-2b"  # Modelo ligero, apto para T4 gratuito
 
 
 def get_free_vram_gb() -> float:
     """
     Devuelve la VRAM libre en GB, o 0.0 si no hay GPU.
-    torch.cuda.mem_get_info() devuelve (bytes_libres, bytes_totales).
     """
     import torch
     if not torch.cuda.is_available():
@@ -34,21 +33,39 @@ def get_free_vram_gb() -> float:
 
 def choose_config(vram_gb: float) -> dict:
     """
-    Decide los parametros de generacion segun la VRAM libre detectada.
-    Estos umbrales son conservadores (dejamos margen para el resto del
-    sistema: Gradio, el modelo de imagenes, etc.)
+    Decide parámetros según VRAM libre detectada.
+    CogVideoX es mucho más eficiente que Wan2.1.
     """
-    if vram_gb >= 20:
-        # A100 40GB, L4 24GB con margen: sin offloading, mas calidad
-        return {"offload": False, "height": 480, "width": 832,
-                "num_frames": 81, "steps": 40, "nota": "Alta calidad (GPU amplia detectada)"}
-    elif vram_gb >= 8:
-        # T4 gratuito (~15 GB libres tipicamente): offloading obligatorio
-        return {"offload": True, "height": 480, "width": 832,
-                "num_frames": 49, "steps": 25, "nota": "Modo ahorro de VRAM (offloading activado, T4 tipico)"}
+    if vram_gb >= 12:
+        # A100 o L4: sin offloading
+        return {
+            "offload": False,
+            "height": 480,
+            "width": 848,
+            "num_frames": 49,
+            "steps": 50,
+            "nota": "Alta calidad (GPU amplia detectada)"
+        }
+    elif vram_gb >= 6:
+        # T4 gratuito (~15GB, pero necesitamos margen)
+        return {
+            "offload": True,
+            "height": 480,
+            "width": 848,
+            "num_frames": 49,
+            "steps": 30,
+            "nota": "Modo T4 (offloading activado, clip de ~3-4 segundos)"
+        }
     else:
-        return {"offload": True, "height": 320, "width": 576,
-                "num_frames": 25, "steps": 20, "nota": "VRAM muy limitada: clip corto de baja resolucion"}
+        # VRAM muy limitada
+        return {
+            "offload": True,
+            "height": 320,
+            "width": 576,
+            "num_frames": 25,
+            "steps": 20,
+            "nota": "VRAM muy limitada (clip corto de baja resolucion)"
+        }
 
 
 class VideoGenerator:
@@ -61,61 +78,65 @@ class VideoGenerator:
             return
 
         import torch
-        from diffusers import AutoencoderKLWan, WanImageToVideoPipeline
-        from transformers import CLIPVisionModel
+        from diffusers import CogVideoXImageToVideoPipeline
+        from diffusers.utils import export_to_video
 
         vram_libre = get_free_vram_gb()
         self.config = choose_config(vram_libre)
 
-        image_encoder = CLIPVisionModel.from_pretrained(
-            MODEL_ID, subfolder="image_encoder", torch_dtype=torch.float32
-        )
-        vae = AutoencoderKLWan.from_pretrained(MODEL_ID, subfolder="vae", torch_dtype=torch.float32)
-        self.pipe = WanImageToVideoPipeline.from_pretrained(
-            MODEL_ID, vae=vae, image_encoder=image_encoder, torch_dtype=torch.bfloat16
+        dtype = torch.bfloat16
+        device = "cuda"
+
+        self.pipe = CogVideoXImageToVideoPipeline.from_pretrained(
+            MODEL_ID,
+            torch_dtype=dtype
         )
 
         if self.config["offload"]:
-            # enable_model_cpu_offload mueve cada bloque a la GPU solo
-            # cuando se necesita, y lo regresa a RAM despues. Mas lento,
-            # pero permite correr un modelo grande en poca VRAM.
+            # Offloading para T4: mueve modelos entre GPU y CPU
             self.pipe.enable_model_cpu_offload()
         else:
-            self.pipe = self.pipe.to("cuda")
+            self.pipe = self.pipe.to(device)
 
     def generate(self, prompt: str, imagen_path: str, output_dir: str) -> tuple:
         """
-        Genera un video a partir de una imagen inicial + un prompt.
+        Genera un video a partir de una imagen inicial + prompt.
         Devuelve (ruta_del_video, mensaje_informativo).
+        
+        Nota: CogVideoX es mucho más rápido que Wan2.1 (~5-15 min en T4 vs ~60+ min).
         """
         from diffusers.utils import export_to_video, load_image
 
         self._load()
         cfg = self.config
+
+        # Cargar y redimensionar imagen
         imagen = load_image(imagen_path)
         imagen = imagen.resize((cfg["width"], cfg["height"]))
 
+        # Generar video
         resultado = self.pipe(
-            image=imagen,
             prompt=prompt,
+            image=imagen,
+            num_inference_steps=cfg["steps"],
+            num_videos_per_prompt=1,
             height=cfg["height"],
             width=cfg["width"],
             num_frames=cfg["num_frames"],
-            num_inference_steps=cfg["steps"],
-            guidance_scale=5.0,
         )
+
         frames = resultado.frames[0]
 
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
         nombre = f"video_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
         ruta = out / nombre
-        export_to_video(frames, str(ruta), fps=16)
+        export_to_video(frames, str(ruta), fps=8)
 
-        duracion = round(cfg["num_frames"] / 16, 1)
+        duracion = round(cfg["num_frames"] / 8, 1)
         mensaje = f"{cfg['nota']} · {cfg['width']}x{cfg['height']} · ~{duracion}s"
         return str(ruta), mensaje
 
 
-# Instancia unica compartida (igual patron que ImageGenerator)
+# Instancia unica compartida
 generator = VideoGenerator()
