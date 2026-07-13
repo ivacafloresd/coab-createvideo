@@ -1,0 +1,9 @@
+gradio>=4.0
+diffusers>=0.31
+transformers
+accelerate
+safetensors
+torch
+ftfy
+imageio
+imageio-ffmpeg
